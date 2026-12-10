@@ -4450,4 +4450,3 @@ Return strictly valid JSON matching the schema. Each category must have exactly 
 
   return null;
 }
-```[cite: 3]
