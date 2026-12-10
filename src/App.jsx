@@ -45,7 +45,10 @@ import {
   BookOpen,
   X,
   Upload,
-  FileText
+  FileText,
+  Calendar,
+  Share2,
+  User
 } from 'lucide-react';
 
 // ============================================================================
@@ -1211,20 +1214,48 @@ function calculatePoints(rank, isDoubled) {
   };
 }
 
-function checkAutoDoubleStatus(roundNumber, doublesRemaining) {
-  const roundsRemainingIncludingCurrent = 12 - roundNumber + 1;
+function checkAutoDoubleStatus(roundNumber, doublesRemaining, totalRounds = 12) {
+  const roundsRemainingIncludingCurrent = totalRounds - roundNumber + 1;
   if (doublesRemaining <= 0) {
     return { forced: false, reason: 'none_left' };
   }
   if (doublesRemaining >= roundsRemainingIncludingCurrent) {
     return {
       forced: true,
-      reason: roundNumber === 11 
-        ? 'Auto-Double Applied! (2 Doubles left with 2 rounds remaining)'
-        : 'Auto-Double Applied! (Final round with 1 Double remaining)'
+      reason:
+        roundsRemainingIncludingCurrent > 1
+          ? `Auto-Double Applied! (${doublesRemaining} Doubles left with ${roundsRemainingIncludingCurrent} rounds remaining)`
+          : 'Auto-Double Applied! (Final round with 1 Double remaining)'
     };
   }
   return { forced: false, reason: 'optional' };
+}
+
+function getTodayDateKey() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function getDateSeededFallbackCategories(dateKey, pool) {
+  let hash = 0;
+  for (let i = 0; i < dateKey.length; i++) {
+    hash = (hash * 31 + dateKey.charCodeAt(i)) >>> 0;
+  }
+  const source = pool.length >= 3 ? pool : BUILTIN_CATEGORIES;
+  const chosen = [];
+  const usedIndices = new Set();
+  for (let i = 0; i < 3; i++) {
+    let idx = (hash + i * 7) % source.length;
+    while (usedIndices.has(idx) && usedIndices.size < source.length) {
+      idx = (idx + 1) % source.length;
+    }
+    usedIndices.add(idx);
+    chosen.push(source[idx]);
+  }
+  return chosen;
 }
 
 function generateRoomCode() {
@@ -1234,6 +1265,21 @@ function generateRoomCode() {
     code += chars.charAt(Math.floor(Math.random() * chars.length));
   }
   return code;
+}
+
+function getGeminiApiKey() {
+  try {
+    if (typeof process !== 'undefined' && process.env && process.env.VITE_GEMINI_API_KEY) {
+      return process.env.VITE_GEMINI_API_KEY;
+    }
+  } catch (_) {}
+  try {
+    const metaEnv = new Function('try { return import.meta.env; } catch (e) { return null; }')();
+    if (metaEnv && metaEnv.VITE_GEMINI_API_KEY) {
+      return metaEnv.VITE_GEMINI_API_KEY;
+    }
+  } catch (_) {}
+  return '';
 }
 
 function loadInitialAliasRules() {
@@ -1276,7 +1322,14 @@ export default function App() {
 
   // Navigation & Game Mode State ('home' | 'local-setup' | 'online-lobby' | 'game')
   const [screen, setScreen] = useState('home');
-  const [mode, setMode] = useState(null); // 'local' | 'online'
+  const [mode, setMode] = useState(null); // 'local' | 'online' | 'daily'
+
+  // Daily Singleplayer Challenge State
+  const [dailyPlayerName, setDailyPlayerName] = useState('');
+  const [isLoadingDaily, setIsLoadingDaily] = useState(false);
+  const [dailyError, setDailyError] = useState('');
+  const [dailyLeaderboard, setDailyLeaderboard] = useState([]);
+  const [copiedDailyShare, setCopiedDailyShare] = useState(false);
 
   // Categories Pool (Built-ins + Saved Custom/Uploaded Lists + AI lists)
   const [categoriesPool, setCategoriesPool] = useState(() => [
@@ -1334,10 +1387,18 @@ export default function App() {
     const initAuth = async () => {
       try {
         if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-          await signInWithCustomToken(auth, __initial_auth_token);
-        } else {
-          await signInAnonymously(auth);
+          try {
+            await signInWithCustomToken(auth, __initial_auth_token);
+            return;
+          } catch (tokenErr) {
+            // Custom tokens only match the Firebase project that issued them;
+            // fall back to anonymous sign-in on a different project (such as Tension).
+            if (tokenErr?.code !== 'auth/custom-token-mismatch') {
+              console.warn('Custom token sign-in failed, falling back to anonymous:', tokenErr);
+            }
+          }
         }
+        await signInAnonymously(auth);
       } catch (err) {
         console.error('Auth error:', err);
       }
@@ -1401,7 +1462,11 @@ export default function App() {
 
   const autoDoubleInfo = useMemo(() => {
     if (!gameState || !activePlayer) return { forced: false, reason: 'none' };
-    return checkAutoDoubleStatus(gameState.currentRound, activePlayer.doublesRemaining);
+    return checkAutoDoubleStatus(
+      gameState.currentRound,
+      activePlayer.doublesRemaining,
+      gameState.totalRounds || 12
+    );
   }, [gameState, activePlayer]);
 
   useEffect(() => {
@@ -1699,7 +1764,7 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
     };
 
     try {
-      const apiKey = import.meta.env.VITE_GEMINI_API_KEY || '';
+      const apiKey = getGeminiApiKey();
       const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
 
       let response = null;
@@ -1800,6 +1865,7 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
       themeIndex: p.themeIndex,
       score: 0,
       doublesRemaining: 2,
+      maxDoubles: 2,
       history: []
     }));
 
@@ -1818,6 +1884,280 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
     });
     setMode('local');
     setScreen('game');
+  };
+
+  // --------------------------------------------------------------------------
+  // 5B. DAILY SINGLEPLAYER CHALLENGE (3 ROUNDS, 1 MANDATORY 2x, SHARED DAILY AI LISTS)
+  // --------------------------------------------------------------------------
+  const generateThreeDailyCategoriesViaAi = async (dateKey) => {
+    const apiKey = getGeminiApiKey();
+    if (!apiKey) return null;
+
+    const prompt = `Generate 3 distinct, fun, well-known Top 15 ranked trivia lists for the Daily Challenge on ${dateKey} (e.g., one pop culture/entertainment, one geography/world facts, and one sports/food/science topic).
+Return strictly valid JSON matching the schema. Each category must have exactly 15 items ranked 1 to 15, with 1-3 common short aliases or nicknames per item for trivia answer matching.`;
+
+    const payload = {
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: 'OBJECT',
+          properties: {
+            categories: {
+              type: 'ARRAY',
+              items: {
+                type: 'OBJECT',
+                properties: {
+                  title: { type: 'STRING' },
+                  subtitle: { type: 'STRING' },
+                  items: {
+                    type: 'ARRAY',
+                    items: {
+                      type: 'OBJECT',
+                      properties: {
+                        rank: { type: 'INTEGER' },
+                        name: { type: 'STRING' },
+                        aliases: {
+                          type: 'ARRAY',
+                          items: { type: 'STRING' }
+                        }
+                      },
+                      required: ['rank', 'name', 'aliases']
+                    }
+                  }
+                },
+                required: ['title', 'subtitle', 'items']
+              }
+            }
+          },
+          required: ['categories']
+        }
+      }
+    };
+
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
+
+    let response = null;
+    let delay = 1000;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      response = await fetch(apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (response.ok) break;
+      await new Promise((r) => setTimeout(r, delay));
+      delay *= 2;
+    }
+
+    if (!response || !response.ok) return null;
+
+    const result = await response.json();
+    const rawJson = result?.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!rawJson) return null;
+
+    const parsed = JSON.parse(rawJson);
+    if (!Array.isArray(parsed.categories) || parsed.categories.length < 3) return null;
+
+    return parsed.categories.slice(0, 3).map((cat, cIdx) => ({
+      id: `daily-${dateKey}-${cIdx}`,
+      title: cat.title || `Daily Top 15 #${cIdx + 1}`,
+      subtitle: cat.subtitle || `Daily Challenge • ${dateKey}`,
+      items: (cat.items || []).slice(0, 15).map((item, idx) => ({
+        rank: idx + 1,
+        name: item.name,
+        aliases: Array.isArray(item.aliases) ? item.aliases : []
+      }))
+    }));
+  };
+
+  const handleStartDailySolo = async () => {
+    setIsLoadingDaily(true);
+    setDailyError('');
+    const dateKey = getTodayDateKey();
+    const cleanName = (dailyPlayerName || onlinePlayerName || 'Solo Challenger').trim() || 'Solo Challenger';
+
+    try {
+      let dailyCategories = null;
+      let isAiGenerated = false;
+
+      if (user) {
+        const dailyDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'daily_challenges', dateKey);
+        const existingSnap = await getDoc(dailyDocRef);
+
+        if (existingSnap.exists() && Array.isArray(existingSnap.data().categories) && existingSnap.data().categories.length >= 3) {
+          dailyCategories = existingSnap.data().categories.slice(0, 3);
+          isAiGenerated = Boolean(existingSnap.data().isAiGenerated);
+        } else {
+          const aiCats = await generateThreeDailyCategoriesViaAi(dateKey);
+          if (aiCats && aiCats.length === 3) {
+            dailyCategories = aiCats;
+            isAiGenerated = true;
+          } else {
+            dailyCategories = getDateSeededFallbackCategories(dateKey, BUILTIN_CATEGORIES);
+            isAiGenerated = false;
+          }
+
+          await setDoc(dailyDocRef, {
+            dateKey,
+            categories: dailyCategories,
+            isAiGenerated,
+            createdAt: Date.now()
+          });
+        }
+      } else {
+        const aiCats = await generateThreeDailyCategoriesViaAi(dateKey);
+        if (aiCats && aiCats.length === 3) {
+          dailyCategories = aiCats;
+          isAiGenerated = true;
+        } else {
+          dailyCategories = getDateSeededFallbackCategories(dateKey, BUILTIN_CATEGORIES);
+        }
+      }
+
+      const soloPlayer = {
+        id: user?.uid || 'solo-player',
+        name: cleanName,
+        themeIndex: 0,
+        score: 0,
+        doublesRemaining: 1,
+        maxDoubles: 1,
+        history: []
+      };
+
+      setDailyLeaderboard([]);
+      setGameState({
+        mode: 'daily',
+        dailyDateKey: dateKey,
+        dailyIsAi: isAiGenerated,
+        status: 'playing',
+        currentRound: 1,
+        totalRounds: 3,
+        categories: dailyCategories,
+        players: [soloPlayer],
+        turnOrder: [soloPlayer.id],
+        currentTurnIndex: 0,
+        roundSubmissions: []
+      });
+      setMode('daily');
+      setScreen('game');
+    } catch (err) {
+      console.error('Daily challenge load error:', err);
+      const fallbackCats = getDateSeededFallbackCategories(dateKey, BUILTIN_CATEGORIES);
+      const soloPlayer = {
+        id: user?.uid || 'solo-player',
+        name: cleanName,
+        themeIndex: 0,
+        score: 0,
+        doublesRemaining: 1,
+        maxDoubles: 1,
+        history: []
+      };
+      setGameState({
+        mode: 'daily',
+        dailyDateKey: dateKey,
+        dailyIsAi: false,
+        status: 'playing',
+        currentRound: 1,
+        totalRounds: 3,
+        categories: fallbackCats,
+        players: [soloPlayer],
+        turnOrder: [soloPlayer.id],
+        currentTurnIndex: 0,
+        roundSubmissions: []
+      });
+      setMode('daily');
+      setScreen('game');
+    } finally {
+      setIsLoadingDaily(false);
+    }
+  };
+
+  // Listen to today's Daily Solo leaderboard when playing or finished in daily mode
+  useEffect(() => {
+    if (!user || mode !== 'daily' || !gameState?.dailyDateKey) return;
+    const scoreDocRef = doc(
+      db,
+      'artifacts',
+      appId,
+      'public',
+      'data',
+      'daily_leaderboards',
+      gameState.dailyDateKey
+    );
+    const unsubscribe = onSnapshot(
+      scoreDocRef,
+      (snap) => {
+        if (snap.exists() && Array.isArray(snap.data().entries)) {
+          const sorted = [...snap.data().entries].sort((a, b) => b.score - a.score);
+          setDailyLeaderboard(sorted);
+        }
+      },
+      (err) => console.warn('Daily leaderboard listener:', err)
+    );
+    return () => unsubscribe();
+  }, [user, mode, gameState?.dailyDateKey]);
+
+  const recordDailySoloResult = async (finalState) => {
+    if (!user || finalState.mode !== 'daily' || !finalState.dailyDateKey) return;
+    const player = finalState.players[0];
+    if (!player) return;
+
+    try {
+      const scoreDocRef = doc(
+        db,
+        'artifacts',
+        appId,
+        'public',
+        'data',
+        'daily_leaderboards',
+        finalState.dailyDateKey
+      );
+      const snap = await getDoc(scoreDocRef);
+      const existingEntries = snap.exists() && Array.isArray(snap.data().entries)
+        ? snap.data().entries
+        : [];
+
+      const filtered = existingEntries.filter((e) => e.playerId !== player.id);
+      const updatedEntries = [
+        ...filtered,
+        {
+          playerId: player.id,
+          name: player.name,
+          score: player.score,
+          completedAt: Date.now()
+        }
+      ].sort((a, b) => b.score - a.score);
+
+      await setDoc(scoreDocRef, {
+        dateKey: finalState.dailyDateKey,
+        entries: updatedEntries
+      });
+    } catch (err) {
+      console.warn('Could not save daily solo score:', err);
+    }
+  };
+
+  const handleCopyDailyShare = () => {
+    if (!gameState || mode !== 'daily') return;
+    const player = gameState.players[0];
+    const roundSummary = player.history
+      .map((h) => {
+        const rankBadge = h.matchedRank
+          ? h.matchedRank <= 10
+            ? `✅ #${h.matchedRank}`
+            : `⚠️ #${h.matchedRank}`
+          : '❌ Miss';
+        const mult = h.isDoubled ? ' (2x)' : '';
+        const pts = h.finalPoints > 0 ? `+${h.finalPoints}` : `${h.finalPoints}`;
+        return `R${h.round}: ${rankBadge}${mult} → ${pts}`;
+      })
+      .join('\n');
+
+    const shareText = `🏆 Top 15 Showdown — Daily Solo (${gameState.dailyDateKey})\nScore: ${player.score} pts\n${roundSummary}`;
+    navigator.clipboard?.writeText(shareText);
+    setCopiedDailyShare(true);
+    setTimeout(() => setCopiedDailyShare(false), 2200);
   };
 
   // --------------------------------------------------------------------------
@@ -1847,6 +2187,7 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
             themeIndex: 0,
             score: 0,
             doublesRemaining: 2,
+            maxDoubles: 2,
             history: []
           }
         ],
@@ -1923,6 +2264,7 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
             themeIndex: nextTheme,
             score: 0,
             doublesRemaining: 2,
+            maxDoubles: 2,
             history: []
           }
         ];
@@ -2018,7 +2360,8 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
 
       const autoStatus = checkAutoDoubleStatus(
         gameState.currentRound,
-        activePlayer.doublesRemaining
+        activePlayer.doublesRemaining,
+        gameState.totalRounds || 12
       );
       const isDoubled =
         activePlayer.doublesRemaining > 0 && (autoStatus.forced || doubleToggle);
@@ -2070,7 +2413,7 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
         });
       }
 
-      if (mode === 'local') {
+      if (mode === 'local' || mode === 'daily') {
         setGameState({
           ...gameState,
           status: nextStatus,
@@ -2103,8 +2446,12 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
     const isFinalRound = gameState.currentRound >= gameState.totalRounds;
 
     if (isFinalRound) {
-      if (mode === 'local') {
-        setGameState({ ...gameState, status: 'finished' });
+      if (mode === 'local' || mode === 'daily') {
+        const finishedState = { ...gameState, status: 'finished' };
+        setGameState(finishedState);
+        if (mode === 'daily') {
+          await recordDailySoloResult(finishedState);
+        }
       } else {
         const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode);
         await updateDoc(roomRef, { status: 'finished' });
@@ -2125,7 +2472,7 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
       roundSubmissions: []
     };
 
-    if (mode === 'local') {
+    if (mode === 'local' || mode === 'daily') {
       setGameState({ ...gameState, ...nextStateUpdates });
     } else {
       const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode);
@@ -2135,6 +2482,11 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
 
   const handlePlayAgain = async () => {
     if (!gameState) return;
+    if (mode === 'daily') {
+      await handleStartDailySolo();
+      return;
+    }
+
     const customCats = categoriesPool.filter((c) => c.isCustom);
     const builtinCats = categoriesPool.filter((c) => !c.isCustom).sort(() => Math.random() - 0.5);
     const chosenCategories = [...customCats, ...builtinCats].slice(0, 12);
@@ -2143,6 +2495,7 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
       ...p,
       score: 0,
       doublesRemaining: 2,
+      maxDoubles: 2,
       history: []
     }));
 
@@ -2382,7 +2735,7 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
               </div>
             </div>
             <p>
-              <strong className="text-amber-300">Two 2x Doubles & Auto-Double Rule:</strong> Each player gets two <strong>2x</strong> multipliers across the 12 rounds. If you haven&apos;t used them by the end, they automatically apply to the final remaining rounds.
+              <strong className="text-amber-300">2x Doubles & Auto-Double Rule:</strong> In 12-round multiplayer games, each player gets two <strong>2x</strong> multipliers. In the <strong>Daily Solo Challenge</strong> (3 rounds), you get one mandatory <strong>2x</strong> multiplier. Any unused doubles automatically apply to the final remaining rounds!
             </p>
           </div>
 
@@ -2672,19 +3025,71 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
             Name items on the Top 15 list without duplicating opponents. Rank #10 scores{' '}
             <span className="text-emerald-400 font-bold">+10 pts</span>, Rank #1 scores{' '}
             <span className="text-emerald-400 font-bold">+1 pt</span>, and Ranks 11–15 hit you for{' '}
-            <span className="text-rose-400 font-bold">-5 pts</span>. Deploy your two{' '}
-            <span className="text-amber-400 font-bold">2x Doubles</span> before Round 12 ends!
+            <span className="text-rose-400 font-bold">-5 pts</span>. Play solo in the{' '}
+            <span className="text-emerald-400 font-bold">Daily 3-Round Challenge</span> or battle friends across 12 rounds!
           </p>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 w-full max-w-4xl mt-10 text-left">
-            <div className="bg-slate-900/90 border border-slate-800 hover:border-indigo-500/60 rounded-3xl p-6 sm:p-8 flex flex-col justify-between shadow-xl transition group">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 w-full max-w-5xl mt-10 text-left">
+            {/* DAILY SINGLEPLAYER CARD */}
+            <div className="bg-gradient-to-b from-emerald-950/35 to-slate-900/95 border border-emerald-500/40 hover:border-emerald-400 rounded-3xl p-6 sm:p-7 flex flex-col justify-between shadow-xl transition group">
+              <div>
+                <div className="flex items-center justify-between mb-5">
+                  <div className="w-12 h-12 rounded-2xl bg-emerald-500/20 border border-emerald-400/30 flex items-center justify-center text-emerald-400 group-hover:scale-105 transition">
+                    <Calendar className="w-6 h-6" />
+                  </div>
+                  <span className="px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 text-[11px] font-black uppercase tracking-wider">
+                    {getTodayDateKey()}
+                  </span>
+                </div>
+                <h2 className="text-2xl font-extrabold text-white">Daily Solo Challenge</h2>
+                <p className="text-slate-400 text-sm mt-2 leading-relaxed">
+                  3 AI-generated Top 15 lists refreshed once per day—identical for every player. You must use your{' '}
+                  <span className="text-amber-300 font-bold">1x Double</span> once before Round 3 ends!
+                </p>
+
+                <div className="mt-4">
+                  <input
+                    type="text"
+                    maxLength={18}
+                    placeholder="Your Solo Name (for leaderboard)"
+                    value={dailyPlayerName}
+                    onChange={(e) => setDailyPlayerName(e.target.value)}
+                    className="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white placeholder-slate-500 text-sm focus:outline-none focus:border-emerald-400"
+                  />
+                </div>
+                {dailyError && (
+                  <p className="text-xs text-rose-400 font-medium mt-2">{dailyError}</p>
+                )}
+              </div>
+
+              <button
+                onClick={handleStartDailySolo}
+                disabled={isLoadingDaily}
+                className="mt-6 w-full py-3.5 px-5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 disabled:opacity-50 text-slate-950 font-black flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20 transition"
+              >
+                {isLoadingDaily ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Loading Daily Lists...</span>
+                  </>
+                ) : (
+                  <>
+                    <User className="w-4 h-4" />
+                    <span>Play Today&apos;s 3 Rounds</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {/* LOCAL PASS & PLAY CARD */}
+            <div className="bg-slate-900/90 border border-slate-800 hover:border-indigo-500/60 rounded-3xl p-6 sm:p-7 flex flex-col justify-between shadow-xl transition group">
               <div>
                 <div className="w-12 h-12 rounded-2xl bg-indigo-500/20 border border-indigo-400/30 flex items-center justify-center text-indigo-400 mb-5 group-hover:scale-105 transition">
                   <Smartphone className="w-6 h-6" />
                 </div>
                 <h2 className="text-2xl font-extrabold text-white">Local Pass & Play</h2>
                 <p className="text-slate-400 text-sm mt-2 leading-relaxed">
-                  Play right away on one device with 2 to 8 players—no external server setup required.
+                  Play a 12-round showdown right away on one device with 2 to 8 players—no external server setup required.
                 </p>
               </div>
               <button
@@ -2696,17 +3101,18 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
               </button>
             </div>
 
-            <div className="bg-slate-900/90 border border-slate-800 hover:border-amber-500/60 rounded-3xl p-6 sm:p-8 flex flex-col justify-between shadow-xl transition">
+            {/* ONLINE MULTIPLAYER CARD */}
+            <div className="bg-slate-900/90 border border-slate-800 hover:border-amber-500/60 rounded-3xl p-6 sm:p-7 flex flex-col justify-between shadow-xl transition">
               <div>
                 <div className="w-12 h-12 rounded-2xl bg-amber-500/20 border border-amber-400/30 flex items-center justify-center text-amber-400 mb-5">
                   <Globe className="w-6 h-6" />
                 </div>
-                <h2 className="text-2xl font-extrabold text-white">Online Multiplayer Room</h2>
+                <h2 className="text-2xl font-extrabold text-white">Online Multiplayer</h2>
                 <p className="text-slate-400 text-sm mt-2 leading-relaxed">
-                  Create a live 4-letter room code and invite friends across devices when connected to Firebase.
+                  Create a live 4-letter room code and invite friends across devices for a 12-round match.
                 </p>
 
-                <div className="mt-5 space-y-3">
+                <div className="mt-4 space-y-2.5">
                   <input
                     type="text"
                     maxLength={18}
@@ -2715,19 +3121,17 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
                     onChange={(e) => setOnlinePlayerName(e.target.value)}
                     className="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white placeholder-slate-500 text-sm focus:outline-none focus:border-amber-400"
                   />
-                  <div className="flex gap-2">
-                    <button
-                      onClick={handleCreateOnlineRoom}
-                      disabled={!authReady || isConnectingRoom}
-                      className="flex-1 py-3 px-4 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-extrabold text-sm shadow-lg shadow-amber-500/20 transition disabled:opacity-50"
-                    >
-                      {isConnectingRoom ? 'Creating...' : 'Create Room'}
-                    </button>
-                  </div>
+                  <button
+                    onClick={handleCreateOnlineRoom}
+                    disabled={!authReady || isConnectingRoom}
+                    className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-extrabold text-sm shadow-lg shadow-amber-500/20 transition disabled:opacity-50"
+                  >
+                    {isConnectingRoom ? 'Creating...' : 'Create Room'}
+                  </button>
 
-                  <div className="relative flex py-1 items-center">
+                  <div className="relative flex py-0.5 items-center">
                     <div className="flex-grow border-t border-slate-800"></div>
-                    <span className="flex-shrink mx-3 text-xs uppercase tracking-wider text-slate-500 font-semibold">or join code</span>
+                    <span className="flex-shrink mx-3 text-[11px] uppercase tracking-wider text-slate-500 font-semibold">or join code</span>
                     <div className="flex-grow border-t border-slate-800"></div>
                   </div>
 
@@ -2738,7 +3142,7 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
                       placeholder="CODE"
                       value={joinRoomCodeInput}
                       onChange={(e) => setJoinRoomCodeInput(e.target.value.toUpperCase())}
-                      className="w-28 px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-center font-mono font-bold tracking-widest uppercase placeholder-slate-600 focus:outline-none focus:border-amber-400"
+                      className="w-24 px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-center font-mono font-bold tracking-widest uppercase placeholder-slate-600 focus:outline-none focus:border-amber-400"
                     />
                     <button
                       onClick={handleJoinOnlineRoom}
@@ -2757,7 +3161,7 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
             </div>
           </div>
 
-          <div className="mt-10 grid grid-cols-2 sm:grid-cols-4 gap-3 w-full max-w-4xl">
+          <div className="mt-10 grid grid-cols-2 sm:grid-cols-4 gap-3 w-full max-w-5xl">
             <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-3.5 text-center">
               <div className="text-xs uppercase tracking-wider text-slate-400 font-bold">Ranks 1 – 10</div>
               <div className="text-lg font-black text-emerald-400 mt-0.5">+1 to +10 pts</div>
@@ -2772,7 +3176,7 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
             </div>
             <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-3.5 text-center">
               <div className="text-xs uppercase tracking-wider text-slate-400 font-bold">2x Multiplier</div>
-              <div className="text-lg font-black text-amber-400 mt-0.5">2 Per Game</div>
+              <div className="text-lg font-black text-amber-400 mt-0.5">1 Daily / 2 Multi</div>
             </div>
           </div>
         </main>
@@ -3167,11 +3571,12 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
   if (screen === 'game' && gameState) {
     const currentCategory = gameState.categories[gameState.currentRound - 1];
     const sortedLeaderboard = [...gameState.players].sort((a, b) => b.score - a.score);
+    const totalRoundsCount = gameState.totalRounds || 12;
 
     const isMyTurn =
       gameState.status === 'playing' &&
       activePlayer &&
-      (mode === 'local' || user?.uid === activePlayer.id);
+      (mode === 'local' || mode === 'daily' || user?.uid === activePlayer.id);
 
     if (gameState.status === 'finished') {
       const topThree = sortedLeaderboard.slice(0, 3);
@@ -3187,80 +3592,142 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
             <div className="text-center space-y-2 pt-2">
               <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-300 text-xs font-extrabold uppercase tracking-widest">
                 <Trophy className="w-4 h-4 text-amber-400" />
-                12 Rounds Complete • Final Results
+                {mode === 'daily'
+                  ? `Daily Solo Challenge (${gameState.dailyDateKey}) • Complete`
+                  : `${totalRoundsCount} Rounds Complete • Final Results`}
               </div>
               <h1 className="text-3xl sm:text-5xl font-black text-white tracking-tight">
-                Showdown Champions
+                {mode === 'daily' ? 'Daily Solo Results' : 'Showdown Champions'}
               </h1>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end pt-4">
-              {topThree[1] && (
-                <div className="order-2 md:order-1 bg-slate-900 border border-slate-700 rounded-3xl p-6 text-center shadow-xl">
-                  <div className="text-xs font-black uppercase tracking-widest text-slate-400 mb-2">
-                    2nd Place
-                  </div>
-                  <div
-                    className={`w-16 h-16 mx-auto rounded-2xl ${
-                      getTheme(topThree[1].themeIndex).bg
-                    } flex items-center justify-center text-3xl shadow-lg mb-3`}
-                  >
-                    {getTheme(topThree[1].themeIndex).icon}
-                  </div>
-                  <div className="text-xl font-extrabold text-white truncate">
-                    {topThree[1].name}
-                  </div>
-                  <div className="text-3xl font-black text-slate-200 mt-1">
-                    {topThree[1].score} <span className="text-sm font-bold text-slate-400">pts</span>
-                  </div>
+            {mode === 'daily' && topThree[0] ? (
+              <div className="max-w-xl mx-auto bg-gradient-to-b from-emerald-500/20 via-slate-900 to-slate-900 border-2 border-emerald-400 rounded-3xl p-7 text-center shadow-2xl space-y-4">
+                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-400 text-slate-950 text-xs font-black uppercase tracking-wider">
+                  <Calendar className="w-3.5 h-3.5" /> {gameState.dailyDateKey} Daily Run
                 </div>
-              )}
+                <div className="text-2xl font-black text-white">{topThree[0].name}</div>
+                <div className="text-5xl font-black text-emerald-400">
+                  {topThree[0].score} <span className="text-lg font-bold text-emerald-200/80">pts</span>
+                </div>
+                <button
+                  onClick={handleCopyDailyShare}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sm font-bold text-white transition"
+                >
+                  {copiedDailyShare ? (
+                    <>
+                      <Check className="w-4 h-4 text-emerald-400" />
+                      <span className="text-emerald-400">Copied Daily Score!</span>
+                    </>
+                  ) : (
+                    <>
+                      <Share2 className="w-4 h-4 text-amber-400" />
+                      <span>Share Today&apos;s Score</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end pt-4">
+                {topThree[1] && (
+                  <div className="order-2 md:order-1 bg-slate-900 border border-slate-700 rounded-3xl p-6 text-center shadow-xl">
+                    <div className="text-xs font-black uppercase tracking-widest text-slate-400 mb-2">
+                      2nd Place
+                    </div>
+                    <div
+                      className={`w-16 h-16 mx-auto rounded-2xl ${
+                        getTheme(topThree[1].themeIndex).bg
+                      } flex items-center justify-center text-3xl shadow-lg mb-3`}
+                    >
+                      {getTheme(topThree[1].themeIndex).icon}
+                    </div>
+                    <div className="text-xl font-extrabold text-white truncate">
+                      {topThree[1].name}
+                    </div>
+                    <div className="text-3xl font-black text-slate-200 mt-1">
+                      {topThree[1].score} <span className="text-sm font-bold text-slate-400">pts</span>
+                    </div>
+                  </div>
+                )}
 
-              {topThree[0] && (
-                <div className="order-1 md:order-2 bg-gradient-to-b from-amber-500/20 via-slate-900 to-slate-900 border-2 border-amber-400 rounded-3xl p-7 text-center shadow-2xl shadow-amber-500/15 relative">
-                  <div className="absolute -top-4 left-1/2 -translate-x-1/2 bg-amber-400 text-slate-950 px-4 py-1 rounded-full text-xs font-black uppercase tracking-wider flex items-center gap-1 shadow">
-                    <Crown className="w-3.5 h-3.5" /> Champion
+                {topThree[0] && (
+                  <div className="order-1 md:order-2 bg-gradient-to-b from-amber-500/20 via-slate-900 to-slate-900 border-2 border-amber-400 rounded-3xl p-7 text-center shadow-2xl shadow-amber-500/15 relative">
+                    <div className="absolute -top-4 left-1/2 -translate-x-1/2 bg-amber-400 text-slate-950 px-4 py-1 rounded-full text-xs font-black uppercase tracking-wider flex items-center gap-1 shadow">
+                      <Crown className="w-3.5 h-3.5" /> Champion
+                    </div>
+                    <div
+                      className={`w-20 h-20 mx-auto rounded-2xl ${
+                        getTheme(topThree[0].themeIndex).bg
+                      } flex items-center justify-center text-4xl shadow-xl mt-2 mb-3`}
+                    >
+                      {getTheme(topThree[0].themeIndex).icon}
+                    </div>
+                    <div className="text-2xl font-black text-white truncate">
+                      {topThree[0].name}
+                    </div>
+                    <div className="text-4xl font-black text-amber-400 mt-1">
+                      {topThree[0].score} <span className="text-base font-bold text-amber-200/80">pts</span>
+                    </div>
                   </div>
-                  <div
-                    className={`w-20 h-20 mx-auto rounded-2xl ${
-                      getTheme(topThree[0].themeIndex).bg
-                    } flex items-center justify-center text-4xl shadow-xl mt-2 mb-3`}
-                  >
-                    {getTheme(topThree[0].themeIndex).icon}
-                  </div>
-                  <div className="text-2xl font-black text-white truncate">
-                    {topThree[0].name}
-                  </div>
-                  <div className="text-4xl font-black text-amber-400 mt-1">
-                    {topThree[0].score} <span className="text-base font-bold text-amber-200/80">pts</span>
-                  </div>
-                </div>
-              )}
+                )}
 
-              {topThree[2] && (
-                <div className="order-3 bg-slate-900 border border-orange-900/60 rounded-3xl p-6 text-center shadow-xl">
-                  <div className="text-xs font-black uppercase tracking-widest text-orange-400/80 mb-2">
-                    3rd Place
+                {topThree[2] && (
+                  <div className="order-3 bg-slate-900 border border-orange-900/60 rounded-3xl p-6 text-center shadow-xl">
+                    <div className="text-xs font-black uppercase tracking-widest text-orange-400/80 mb-2">
+                      3rd Place
+                    </div>
+                    <div
+                      className={`w-16 h-16 mx-auto rounded-2xl ${
+                        getTheme(topThree[2].themeIndex).bg
+                      } flex items-center justify-center text-3xl shadow-lg mb-3`}
+                    >
+                      {getTheme(topThree[2].themeIndex).icon}
+                    </div>
+                    <div className="text-xl font-extrabold text-white truncate">
+                      {topThree[2].name}
+                    </div>
+                    <div className="text-3xl font-black text-orange-300 mt-1">
+                      {topThree[2].score} <span className="text-sm font-bold text-slate-400">pts</span>
+                    </div>
                   </div>
-                  <div
-                    className={`w-16 h-16 mx-auto rounded-2xl ${
-                      getTheme(topThree[2].themeIndex).bg
-                    } flex items-center justify-center text-3xl shadow-lg mb-3`}
-                  >
-                    {getTheme(topThree[2].themeIndex).icon}
-                  </div>
-                  <div className="text-xl font-extrabold text-white truncate">
-                    {topThree[2].name}
-                  </div>
-                  <div className="text-3xl font-black text-orange-300 mt-1">
-                    {topThree[2].score} <span className="text-sm font-bold text-slate-400">pts</span>
-                  </div>
+                )}
+              </div>
+            )}
+
+            {mode === 'daily' && dailyLeaderboard.length > 0 && (
+              <div className="bg-slate-900 border border-emerald-500/30 rounded-3xl p-6 shadow-xl space-y-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-lg font-extrabold text-white flex items-center gap-2">
+                    <Trophy className="w-5 h-5 text-emerald-400" />
+                    <span>Today&apos;s Global Daily Leaderboard ({gameState.dailyDateKey})</span>
+                  </h2>
+                  <span className="text-xs text-slate-400">{dailyLeaderboard.length} player(s)</span>
                 </div>
-              )}
-            </div>
+                <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                  {dailyLeaderboard.map((entry, idx) => (
+                    <div
+                      key={entry.playerId + idx}
+                      className={`flex items-center justify-between px-4 py-2.5 rounded-xl border text-sm ${
+                        entry.playerId === user?.uid
+                          ? 'bg-emerald-950/40 border-emerald-500/50 text-white'
+                          : 'bg-slate-950 border-slate-800 text-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3">
+                        <span className="font-black text-slate-400 w-6">#{idx + 1}</span>
+                        <span className="font-bold">{entry.name}</span>
+                      </div>
+                      <span className="font-black text-emerald-400">{entry.score} pts</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl space-y-4">
-              <h2 className="text-lg font-extrabold text-white">Final Leaderboard & Stats</h2>
+              <h2 className="text-lg font-extrabold text-white">
+                {mode === 'daily' ? 'Your Run Breakdown' : 'Final Leaderboard & Stats'}
+              </h2>
               <div className="space-y-2.5">
                 {sortedLeaderboard.map((player, idx) => {
                   const theme = getTheme(player.themeIndex);
@@ -3345,7 +3812,7 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
             )}
 
             <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl space-y-4">
-              <h3 className="text-lg font-extrabold text-white">12-Round Recap</h3>
+              <h3 className="text-lg font-extrabold text-white">{totalRoundsCount}-Round Recap</h3>
               <div className="space-y-3 max-h-[420px] overflow-y-auto pr-1">
                 {gameState.categories.map((cat, rIdx) => {
                   const roundNum = rIdx + 1;
@@ -3401,13 +3868,17 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
             </div>
 
             <div className="flex flex-col sm:flex-row gap-3 pb-8">
-              {(mode === 'local' || user?.uid === gameState.hostId) && (
+              {(mode === 'local' || mode === 'daily' || user?.uid === gameState.hostId) && (
                 <button
                   onClick={handlePlayAgain}
                   className="flex-1 py-4 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-black text-lg flex items-center justify-center gap-2 shadow-xl shadow-amber-500/20 transition"
                 >
                   <RotateCcw className="w-5 h-5" />
-                  <span>Play Again (New 12 Categories)</span>
+                  <span>
+                    {mode === 'daily'
+                      ? "Replay Today's Daily Challenge"
+                      : 'Play Again (New 12 Categories)'}
+                  </span>
                 </button>
               )}
               <button
@@ -3432,16 +3903,22 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
           <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
               <div className="px-3 py-1 rounded-xl bg-indigo-600 text-white font-black text-sm tracking-wide">
-                ROUND {gameState.currentRound} / {gameState.totalRounds}
+                ROUND {gameState.currentRound} / {totalRoundsCount}
               </div>
+              {mode === 'daily' && (
+                <div className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-xs font-bold text-emerald-300 flex items-center gap-1.5">
+                  <Calendar className="w-3.5 h-3.5" />
+                  <span>DAILY SOLO • {gameState.dailyDateKey}</span>
+                </div>
+              )}
               {mode === 'online' && (
                 <div className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-xs font-mono font-bold text-amber-400">
                   ROOM: {roomCode}
                 </div>
               )}
-              {gameState.currentRound >= 11 && (
+              {autoDoubleInfo.forced && (
                 <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-400/30 text-amber-300 text-xs font-bold">
-                  <Zap className="w-3.5 h-3.5" /> End-Game Auto-Double Zone
+                  <Zap className="w-3.5 h-3.5" /> Mandatory 2x Double Active
                 </span>
               )}
             </div>
@@ -3598,7 +4075,9 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
                     </div>
                     <div className="text-right text-xs text-slate-400">
                       Doubles Left:{' '}
-                      <span className="font-black text-amber-400">{activePlayer.doublesRemaining}/2</span>
+                      <span className="font-black text-amber-400">
+                        {activePlayer.doublesRemaining}/{activePlayer.maxDoubles ?? (mode === 'daily' ? 1 : 2)}
+                      </span>
                     </div>
                   </div>
 
@@ -3632,7 +4111,9 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
                           </div>
                           <div className="text-xs text-slate-400">
                             {activePlayer.doublesRemaining <= 0
-                              ? 'You have used both of your 2x Doubles.'
+                              ? mode === 'daily'
+                                ? 'You already used your 1 Daily 2x Double.'
+                                : 'You have used both of your 2x Doubles.'
                               : autoDoubleInfo.forced
                               ? autoDoubleInfo.reason
                               : 'Optional: Double your points (or penalty) for this round.'}
@@ -3771,14 +4252,16 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
                     })}
                   </div>
 
-                  {(mode === 'local' || user?.uid === gameState.hostId) ? (
+                  {(mode === 'local' || mode === 'daily' || user?.uid === gameState.hostId) ? (
                     <button
                       onClick={handleAdvanceFromReveal}
                       className="w-full py-4 mt-2 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-black text-lg flex items-center justify-center gap-2 shadow-xl shadow-amber-500/20 transition"
                     >
                       <span>
-                        {gameState.currentRound >= gameState.totalRounds
-                          ? 'See Final Podium & Winner'
+                        {gameState.currentRound >= totalRoundsCount
+                          ? mode === 'daily'
+                            ? 'See Daily Solo Results'
+                            : 'See Final Podium & Winner'
                           : `Continue to Round ${gameState.currentRound + 1}`}
                       </span>
                       <ChevronRight className="w-5 h-5" />
@@ -3864,10 +4347,10 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
               <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                 <h2 className="text-base font-black text-white flex items-center gap-2">
                   <Trophy className="w-4 h-4 text-amber-400" />
-                  <span>Live Standings</span>
+                  <span>{mode === 'daily' ? 'Daily Run Status' : 'Live Standings'}</span>
                 </h2>
                 <span className="text-xs font-bold text-slate-400">
-                  {12 - gameState.currentRound} rounds left after this
+                  {totalRoundsCount - gameState.currentRound} rounds left after this
                 </span>
               </div>
 
@@ -3878,8 +4361,11 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
                     gameState.status === 'playing' && activePlayer?.id === player.id;
                   const forcedNext = checkAutoDoubleStatus(
                     gameState.currentRound,
-                    player.doublesRemaining
+                    player.doublesRemaining,
+                    totalRoundsCount
                   ).forced;
+                  const maxDoublesCount = player.maxDoubles ?? (mode === 'daily' ? 1 : 2);
+                  const doubleSlots = Array.from({ length: maxDoublesCount }, (_, i) => i);
 
                   return (
                     <div
@@ -3905,7 +4391,7 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
                               {player.name}
                             </div>
                             <div className="flex items-center gap-1 mt-0.5">
-                              {[0, 1].map((dSlot) => (
+                              {doubleSlots.map((dSlot) => (
                                 <span
                                   key={dSlot}
                                   className={`text-[10px] font-black px-1.5 py-0.2 rounded ${
