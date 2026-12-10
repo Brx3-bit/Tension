@@ -1,11 +1,4 @@
-* **Daily Solo Challenge:** 3 rounds, mandatory 1× **2x Double** (auto-locks on Round 3 if unused), daily shared lists per calendar date (`YYYY-MM-DD`) cached in Firestore with Gemini AI generation + deterministic fallback, daily leaderboard, and score sharing.
-* **Multiplayer & Daily Mode Polish:** **30-second turn timer** during online multiplayer turns (with automatic turn pass when time hits `0`), custom category syncing on online rooms, and clear **Built-In / Custom List / AI Daily** badges on active and revealed rounds.
-* **Improved Answer Matching:** Punctuation/hyphen normalization, basic plural/singular token normalization, custom `Name = Alias` rules, and controlled typo tolerance.
-* **Clean Modular Structure:** Clearly separated constants/data, answer-matching/parsing helpers, Firebase/Gemini helpers, and main game UI.
-
-*(Note: Because `src/App.jsx` is a full React + Tailwind + Firebase application, double-check that your Firebase config and `VITE_GEMINI_API_KEY` are configured in your environment/Vercel as you already set up.)*
-
-```jsx
+jsx
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
