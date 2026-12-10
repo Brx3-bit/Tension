@@ -1699,7 +1699,7 @@ Return strictly valid JSON matching the schema. Rank 1 must be #1 on the list do
     };
 
     try {
-      const apiKey = '';
+      const apiKey = import.meta.env.VITE_GEMINI_API_KEY || '';
       const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
 
       let response = null;
